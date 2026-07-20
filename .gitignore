@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.mp3
+*.wav
+*.m4a
+*.srt
+*.vtt
+_temp_tts/
+.DS_Store
+.ipynb_checkpoints/
