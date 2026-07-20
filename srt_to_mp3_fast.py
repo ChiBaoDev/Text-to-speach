@@ -3,14 +3,17 @@
 
 - Không căn thời gian theo subtitle.
 - Tự gom các block SRT bị ngắt giữa câu thành câu hoàn chỉnh.
-- Tạo giọng từng câu/đoạn bằng gTTS song song.
+- Mặc định dùng Edge TTS để tránh lỗi 429/rate-limit thường gặp của gTTS.
+- Vẫn hỗ trợ gTTS nếu cần.
 - Ghép tất cả audio đúng thứ tự thành một file MP3.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import html
+import random
 import re
 import shutil
 import sys
@@ -21,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+import edge_tts
 from gtts import gTTS
 from pydub import AudioSegment
 from tqdm.auto import tqdm
@@ -49,6 +53,16 @@ MULTISPACE_RE = re.compile(r"\s+")
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？…])\s+")
 SENTENCE_END_RE = re.compile(r"[.!?。！？…]+[\"'”’\)\]\}»]*$")
 CLOSING_CHARS = " \t\n\r\"'”’)]}»"
+DEFAULT_PROVIDER = "edge"
+DEFAULT_EDGE_VOICE_BY_LANG = {
+    "vi": "vi-VN-HoaiMyNeural",
+    "en": "en-US-JennyNeural",
+    "ja": "ja-JP-NanamiNeural",
+    "ko": "ko-KR-SunHiNeural",
+    "zh-cn": "zh-CN-XiaoxiaoNeural",
+    "zh": "zh-CN-XiaoxiaoNeural",
+}
+SUPPORTED_PROVIDERS = {"edge", "gtts"}
 
 
 @dataclass(frozen=True)
@@ -304,23 +318,75 @@ def resolve_pause_ms(text: str, pause_ms: int | str) -> int:
     return max(0, int(pause_ms))
 
 
+def normalize_provider(provider: str) -> str:
+    normalized = provider.strip().lower()
+    if normalized not in SUPPORTED_PROVIDERS:
+        raise ValueError(f"Provider không hỗ trợ: {provider}. Chọn: edge hoặc gtts")
+    return normalized
+
+
+def default_edge_voice(lang: str) -> str:
+    return DEFAULT_EDGE_VOICE_BY_LANG.get(lang.strip().lower(), "en-US-JennyNeural")
+
+
+def edge_rate_value(rate: str) -> str:
+    rate = str(rate).strip()
+    if rate in {"", "0", "+0", "+0%", "0%"}:
+        return "+0%"
+    if rate.endswith("%"):
+        value = int(rate[:-1])
+        return f"{value:+d}%"
+    value = int(rate)
+    return f"{value:+d}%"
+
+
+def run_async(coro):
+    """Chạy coroutine an toàn trong script thường và notebook Colab."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    import nest_asyncio
+
+    nest_asyncio.apply(loop)
+    return loop.run_until_complete(coro)
+
+
+async def save_edge_tts(text: str, out_path: Path, voice: str, rate: str) -> None:
+    communicate = edge_tts.Communicate(text=text, voice=voice, rate=edge_rate_value(rate))
+    await communicate.save(str(out_path))
+
+
+def save_gtts(text: str, out_path: Path, lang: str, tld: str, slow: bool) -> None:
+    tts = gTTS(text=text, lang=lang, tld=tld, slow=slow)
+    tts.save(str(out_path))
+
+
 def synthesize_part(
     part: SpeechPart,
     temp_dir: Path,
+    provider: str,
     lang: str,
     tld: str,
     slow: bool,
+    edge_voice: str,
+    edge_rate: str,
     retries: int,
     retry_delay: float,
 ) -> SpeechResult:
-    """Tạo một file MP3 tạm cho một phần text, có retry khi lỗi mạng/API."""
+    """Tạo một file MP3 tạm cho một phần text, có retry/backoff khi lỗi mạng/API."""
     out_path = temp_dir / f"part_{part.index:06d}.mp3"
+    provider = normalize_provider(provider)
     last_error: Exception | None = None
 
     for attempt in range(1, retries + 1):
         try:
-            tts = gTTS(text=part.text, lang=lang, tld=tld, slow=slow)
-            tts.save(str(out_path))
+            if provider == "edge":
+                run_async(save_edge_tts(part.text, out_path, voice=edge_voice, rate=edge_rate))
+            else:
+                save_gtts(part.text, out_path, lang=lang, tld=tld, slow=slow)
+
             if out_path.exists() and out_path.stat().st_size > 0:
                 return SpeechResult(
                     index=part.index,
@@ -333,17 +399,23 @@ def synthesize_part(
         except Exception as exc:  # noqa: BLE001 - cần retry mọi lỗi mạng/TTS
             last_error = exc
             if attempt < retries:
-                time.sleep(retry_delay * attempt)
+                sleep_seconds = retry_delay * (2 ** (attempt - 1)) + random.uniform(0.2, 0.8)
+                time.sleep(sleep_seconds)
 
-    raise RuntimeError(f"Không tạo được audio cho phần #{part.index}: {part.text[:80]!r}") from last_error
+    raise RuntimeError(
+        f"Không tạo được audio cho phần #{part.index} bằng provider {provider}: {part.text[:80]!r}"
+    ) from last_error
 
 
 def synthesize_all(
     parts: Sequence[SpeechPart],
     temp_dir: Path,
+    provider: str,
     lang: str,
     tld: str,
     slow: bool,
+    edge_voice: str,
+    edge_rate: str,
     workers: int,
     retries: int,
     retry_delay: float,
@@ -352,6 +424,10 @@ def synthesize_all(
     if not parts:
         return []
 
+    provider = normalize_provider(provider)
+    if provider == "edge":
+        # Edge TTS ổn định hơn khi chạy ít luồng; vẫn nhanh và tránh bị chặn.
+        workers = min(workers, 3)
     workers = max(1, min(workers, len(parts)))
     results: list[SpeechResult] = []
 
@@ -361,9 +437,12 @@ def synthesize_all(
                 synthesize_part,
                 part,
                 temp_dir,
+                provider,
                 lang,
                 tld,
                 slow,
+                edge_voice,
+                edge_rate,
                 retries,
                 retry_delay,
             )
@@ -471,6 +550,9 @@ def convert_srt_to_mp3(
     output_path: Path,
     lang: str = "vi",
     tld: str = "com",
+    provider: str = DEFAULT_PROVIDER,
+    edge_voice: str | None = None,
+    edge_rate: str = "+0%",
     workers: int = 8,
     slow: bool = False,
     pause_ms: int | str = "natural",
@@ -480,8 +562,8 @@ def convert_srt_to_mp3(
     fit_to_srt_duration: bool = True,
     target_extra_seconds: float = 2.0,
     max_speed_factor: float = 1.5,
-    retries: int = 3,
-    retry_delay: float = 1.5,
+    retries: int = 5,
+    retry_delay: float = 3.0,
     bitrate: str = "192k",
     keep_temp: bool = False,
 ) -> Path:
@@ -491,6 +573,9 @@ def convert_srt_to_mp3(
 
     if not input_path.exists():
         raise FileNotFoundError(f"Không tìm thấy file SRT: {input_path}")
+
+    provider = normalize_provider(provider)
+    edge_voice = edge_voice or default_edge_voice(lang)
 
     srt_text = read_text_auto(input_path)
     srt_duration_ms = get_srt_duration_ms(srt_text)
@@ -514,6 +599,10 @@ def convert_srt_to_mp3(
     if srt_duration_ms:
         print(f"Thời lượng mục tiêu từ SRT: {srt_duration_ms / 1000:.2f}s")
     print(f"Gom block bị ngắt giữa câu: {merge_sentences}")
+    print(f"Provider TTS: {provider}")
+    if provider == "edge":
+        print(f"Edge voice: {edge_voice}")
+        print(f"Edge rate: {edge_rate}")
     print(f"Khoảng nghỉ giữa câu: {pause_ms}")
     print(f"Tự tinh chỉnh tốc độ theo SRT: {fit_to_srt_duration}")
     print(f"Thư mục tạm: {temp_dir}")
@@ -522,9 +611,12 @@ def convert_srt_to_mp3(
         results = synthesize_all(
             parts=parts,
             temp_dir=temp_dir,
+            provider=provider,
             lang=lang,
             tld=tld,
             slow=slow,
+            edge_voice=edge_voice,
+            edge_rate=edge_rate,
             workers=workers,
             retries=retries,
             retry_delay=retry_delay,
@@ -572,12 +664,15 @@ def pause_value(value: str) -> int | str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Đọc file SRT thành MP3 bằng gTTS đa luồng, gom các block bị ngắt giữa câu."
+        description="Đọc file SRT thành MP3 bằng Edge TTS/gTTS, gom các block bị ngắt giữa câu."
     )
     parser.add_argument("input", type=Path, help="Đường dẫn file .srt")
     parser.add_argument("-o", "--output", type=Path, default=Path("output.mp3"), help="File MP3 đầu ra")
-    parser.add_argument("--lang", default="vi", help="Mã ngôn ngữ gTTS, ví dụ: vi, en, ja, ko")
-    parser.add_argument("--tld", default="com", help="Google TTS top-level domain, mặc định: com")
+    parser.add_argument("--lang", default="vi", help="Mã ngôn ngữ, ví dụ: vi, en, ja, ko")
+    parser.add_argument("--tld", default="com", help="Google TTS top-level domain nếu dùng provider gtts")
+    parser.add_argument("--provider", choices=sorted(SUPPORTED_PROVIDERS), default=DEFAULT_PROVIDER, help="TTS provider")
+    parser.add_argument("--edge-voice", default=None, help="Voice Edge TTS, ví dụ: vi-VN-HoaiMyNeural")
+    parser.add_argument("--edge-rate", default="+0%", help="Tốc độ Edge TTS, ví dụ: +0%, +10%, -10%")
     parser.add_argument("--workers", type=positive_int, default=8, help="Số luồng tạo giọng song song")
     parser.add_argument("--slow", action="store_true", help="Đọc chậm; mặc định là tốc độ bình thường")
     parser.add_argument(
@@ -617,8 +712,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.5,
         help="Mức tăng tốc tối đa khi fit thời lượng, ví dụ 1.5 = nhanh hơn 50%",
     )
-    parser.add_argument("--retries", type=positive_int, default=3, help="Số lần thử lại khi tạo một đoạn lỗi")
-    parser.add_argument("--retry-delay", type=float, default=1.5, help="Thời gian chờ retry cơ bản, giây")
+    parser.add_argument("--retries", type=positive_int, default=5, help="Số lần thử lại khi tạo một đoạn lỗi")
+    parser.add_argument("--retry-delay", type=float, default=3.0, help="Thời gian chờ retry cơ bản, giây")
     parser.add_argument("--bitrate", default="192k", help="Bitrate MP3 đầu ra")
     parser.add_argument("--keep-temp", action="store_true", help="Giữ lại các MP3 tạm để debug")
     parser.set_defaults(merge_sentences=True, fit_to_srt_duration=True)
@@ -635,6 +730,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_path=args.output,
             lang=args.lang,
             tld=args.tld,
+            provider=args.provider,
+            edge_voice=args.edge_voice,
+            edge_rate=args.edge_rate,
             workers=args.workers,
             slow=args.slow,
             pause_ms=args.pause_ms,
