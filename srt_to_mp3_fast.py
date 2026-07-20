@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Chuyển file SRT thành MP3 đọc liền mạch bằng nhiều luồng.
+"""Chuyển file SRT thành MP3 đọc tự nhiên bằng nhiều luồng.
 
 - Không căn thời gian theo subtitle.
-- Tạo giọng từng đoạn bằng gTTS song song.
+- Tự gom các block SRT bị ngắt giữa câu thành câu hoàn chỉnh.
+- Tạo giọng từng câu/đoạn bằng gTTS song song.
 - Ghép tất cả audio đúng thứ tự thành một file MP3.
 """
 
@@ -39,16 +40,23 @@ DEFAULT_ENCODINGS = (
 TIME_LINE_RE = re.compile(
     r"^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}.*$"
 )
+TIME_RANGE_RE = re.compile(
+    r"(?P<start>\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(?P<end>\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})"
+)
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 SRT_STYLE_RE = re.compile(r"\{\\.*?\}")
 MULTISPACE_RE = re.compile(r"\s+")
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？…])\s+")
+SENTENCE_END_RE = re.compile(r"[.!?。！？…]+[\"'”’\)\]\}»]*$")
+CLOSING_CHARS = " \t\n\r\"'”’)]}»"
 
 
 @dataclass(frozen=True)
 class SpeechPart:
     index: int
     text: str
+    sentence_index: int
+    is_sentence_end: bool
 
 
 @dataclass(frozen=True)
@@ -56,6 +64,8 @@ class SpeechResult:
     index: int
     path: Path
     text: str
+    sentence_index: int
+    is_sentence_end: bool
 
 
 def read_text_auto(path: Path, encodings: Sequence[str] = DEFAULT_ENCODINGS) -> str:
@@ -89,8 +99,36 @@ def clean_caption_text(text: str) -> str:
     return text.strip()
 
 
+def has_sentence_end(text: str) -> bool:
+    """Nhận diện một đoạn đã kết thúc câu hay chưa dựa trên dấu câu."""
+    cleaned = clean_caption_text(text).rstrip(CLOSING_CHARS).strip()
+    return bool(cleaned and SENTENCE_END_RE.search(cleaned))
+
+
+def parse_srt_timestamp_to_ms(value: str) -> int:
+    """Đổi timestamp SRT thành millisecond."""
+    hours_text, minutes_text, seconds_text = value.replace(",", ".").split(":")
+    seconds_parts = seconds_text.split(".", maxsplit=1)
+    seconds = int(seconds_parts[0])
+    millis = int(seconds_parts[1].ljust(3, "0")[:3]) if len(seconds_parts) == 2 else 0
+    return (
+        int(hours_text) * 3_600_000
+        + int(minutes_text) * 60_000
+        + seconds * 1_000
+        + millis
+    )
+
+
+def get_srt_duration_ms(srt_text: str) -> int | None:
+    """Lấy thời lượng mục tiêu từ timestamp cuối trong file SRT."""
+    ends: list[int] = []
+    for match in TIME_RANGE_RE.finditer(srt_text):
+        ends.append(parse_srt_timestamp_to_ms(match.group("end")))
+    return max(ends) if ends else None
+
+
 def parse_srt_text(srt_text: str) -> list[str]:
-    """Tách SRT thành danh sách câu/đoạn cần đọc theo thứ tự xuất hiện."""
+    """Tách SRT thành danh sách block lời thoại theo thứ tự xuất hiện."""
     normalized = srt_text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not normalized:
         return []
@@ -116,6 +154,39 @@ def parse_srt_text(srt_text: str) -> list[str]:
             captions.append(caption)
 
     return captions
+
+
+def merge_incomplete_sentences(captions: Iterable[str], max_sentence_chars: int = 700) -> list[str]:
+    """Gom các block SRT bị ngắt giữa câu thành câu/đoạn hoàn chỉnh.
+
+    Ví dụ SRT hay bị tách như:
+    - Block 1: "Hôm nay tôi muốn"
+    - Block 2: "giới thiệu với các bạn."
+
+    Hàm này sẽ ghép thành: "Hôm nay tôi muốn giới thiệu với các bạn."
+    Chỉ khi gặp dấu kết câu như `.`, `?`, `!`, `…` mới xem là hết câu.
+    Nếu phụ đề không có dấu câu, `max_sentence_chars` sẽ chặn để không tạo request TTS quá dài.
+    """
+    merged: list[str] = []
+    buffer: list[str] = []
+    max_sentence_chars = max(1, max_sentence_chars)
+
+    for caption in captions:
+        caption = clean_caption_text(caption)
+        if not caption:
+            continue
+
+        buffer.append(caption)
+        current = clean_caption_text(" ".join(buffer))
+
+        if has_sentence_end(current) or len(current) >= max_sentence_chars:
+            merged.append(current)
+            buffer = []
+
+    if buffer:
+        merged.append(clean_caption_text(" ".join(buffer)))
+
+    return merged
 
 
 def split_long_text(text: str, max_chars: int) -> list[str]:
@@ -173,17 +244,29 @@ def split_by_words(text: str, max_chars: int) -> list[str]:
 
 
 def build_speech_parts(captions: Iterable[str], max_chars_per_part: int) -> list[SpeechPart]:
-    """Tạo danh sách phần đọc cuối cùng, đánh số liên tục để ghép đúng thứ tự."""
+    """Tạo danh sách phần đọc cuối cùng, đánh số liên tục để ghép đúng thứ tự.
+
+    Một câu quá dài có thể phải chia thành nhiều request TTS, nhưng các mảnh đó
+    được đánh dấu `is_sentence_end=False` để khi ghép sẽ không chèn nghỉ giữa câu.
+    """
     parts: list[SpeechPart] = []
-    for caption in captions:
-        for chunk in split_long_text(caption, max_chars_per_part):
-            parts.append(SpeechPart(index=len(parts), text=chunk))
+    for sentence_index, caption in enumerate(captions):
+        chunks = split_long_text(caption, max_chars_per_part)
+        for chunk_pos, chunk in enumerate(chunks):
+            parts.append(
+                SpeechPart(
+                    index=len(parts),
+                    text=chunk,
+                    sentence_index=sentence_index,
+                    is_sentence_end=chunk_pos == len(chunks) - 1,
+                )
+            )
     return parts
 
 
 def estimate_natural_pause_ms(text: str, min_pause_ms: int = 220, max_pause_ms: int = 900) -> int:
     """Ước lượng khoảng nghỉ tự nhiên dựa trên dấu câu và độ dài câu."""
-    cleaned = clean_caption_text(text).rstrip(' "\'”’)]}»').strip()
+    cleaned = clean_caption_text(text).rstrip(CLOSING_CHARS).strip()
     if not cleaned:
         return 0
 
@@ -212,7 +295,7 @@ def estimate_natural_pause_ms(text: str, min_pause_ms: int = 220, max_pause_ms: 
 
 
 def resolve_pause_ms(text: str, pause_ms: int | str) -> int:
-    """Trả về số ms nghỉ giữa hai đoạn, hỗ trợ chế độ natural/auto."""
+    """Trả về số ms nghỉ giữa hai câu, hỗ trợ chế độ natural/auto."""
     if isinstance(pause_ms, str):
         normalized = pause_ms.strip().lower()
         if normalized in {"natural", "auto", "tu-nhien", "tu nhien", "tự nhiên"}:
@@ -239,7 +322,13 @@ def synthesize_part(
             tts = gTTS(text=part.text, lang=lang, tld=tld, slow=slow)
             tts.save(str(out_path))
             if out_path.exists() and out_path.stat().st_size > 0:
-                return SpeechResult(index=part.index, path=out_path, text=part.text)
+                return SpeechResult(
+                    index=part.index,
+                    path=out_path,
+                    text=part.text,
+                    sentence_index=part.sentence_index,
+                    is_sentence_end=part.is_sentence_end,
+                )
             raise RuntimeError(f"File audio rỗng: {out_path}")
         except Exception as exc:  # noqa: BLE001 - cần retry mọi lỗi mạng/TTS
             last_error = exc
@@ -287,13 +376,50 @@ def synthesize_all(
     return sorted(results, key=lambda item: item.index)
 
 
+def calculate_fit_speed_factor(
+    current_duration_ms: int,
+    srt_duration_ms: int | None,
+    target_extra_seconds: float = 2.0,
+    max_speed_factor: float = 1.5,
+) -> float:
+    """Tính hệ số tăng tốc để MP3 chỉ lố SRT khoảng `target_extra_seconds`."""
+    if not srt_duration_ms or srt_duration_ms <= 0:
+        return 1.0
+
+    allowed_duration_ms = srt_duration_ms + int(max(0.0, target_extra_seconds) * 1000)
+    if current_duration_ms <= allowed_duration_ms:
+        return 1.0
+
+    needed_factor = current_duration_ms / allowed_duration_ms
+    return min(max(1.01, needed_factor), max(1.01, max_speed_factor))
+
+
+def build_atempo_filter(speed_factor: float) -> str:
+    """Tạo chuỗi ffmpeg atempo để tăng tốc nhưng giữ cao độ giọng ổn định."""
+    factors: list[float] = []
+    remaining = max(1.0, speed_factor)
+    while remaining > 2.0:
+        factors.append(2.0)
+        remaining /= 2.0
+    factors.append(remaining)
+    return ",".join(f"atempo={factor:.6f}" for factor in factors)
+
+
 def concat_mp3(
     results: Sequence[SpeechResult],
     output_path: Path,
     pause_ms: int | str = "natural",
     bitrate: str = "192k",
+    srt_duration_ms: int | None = None,
+    fit_to_srt_duration: bool = True,
+    target_extra_seconds: float = 2.0,
+    max_speed_factor: float = 1.5,
 ) -> None:
-    """Ghép các MP3 tạm thành file MP3 hoàn chỉnh theo đúng thứ tự."""
+    """Ghép các MP3 tạm thành file MP3 hoàn chỉnh theo đúng thứ tự.
+
+    Chỉ chèn khoảng nghỉ sau khi kết thúc một câu. Nếu một câu dài bị chia thành
+    nhiều request TTS thì các mảnh trong cùng câu được ghép sát nhau.
+    """
     if not results:
         raise ValueError("Không có đoạn audio nào để ghép")
 
@@ -301,13 +427,43 @@ def concat_mp3(
 
     for pos, result in enumerate(tqdm(results, desc="Ghép MP3", unit="đoạn")):
         combined += AudioSegment.from_file(result.path, format="mp3")
-        if pos < len(results) - 1:
+        if result.is_sentence_end and pos < len(results) - 1:
             current_pause_ms = resolve_pause_ms(result.text, pause_ms)
             if current_pause_ms > 0:
                 combined += AudioSegment.silent(duration=current_pause_ms)
 
+    before_fit_ms = len(combined)
+    speed_factor = (
+        calculate_fit_speed_factor(
+            current_duration_ms=before_fit_ms,
+            srt_duration_ms=srt_duration_ms,
+            target_extra_seconds=target_extra_seconds,
+            max_speed_factor=max_speed_factor,
+        )
+        if fit_to_srt_duration
+        else 1.0
+    )
+    estimated_final_ms = int(before_fit_ms / speed_factor)
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    combined.export(output_path, format="mp3", bitrate=bitrate)
+    export_kwargs: dict[str, object] = {"format": "mp3", "bitrate": bitrate}
+    if speed_factor > 1.0:
+        export_kwargs["parameters"] = ["-filter:a", build_atempo_filter(speed_factor)]
+    combined.export(output_path, **export_kwargs)
+
+    final_duration_ms = estimated_final_ms
+    try:
+        final_duration_ms = len(AudioSegment.from_file(output_path, format="mp3"))
+    except Exception:
+        pass
+
+    if srt_duration_ms:
+        print(f"Thời lượng SRT: {srt_duration_ms / 1000:.2f}s")
+        print(f"Mục tiêu tối đa: {(srt_duration_ms / 1000) + target_extra_seconds:.2f}s")
+    print(f"Thời lượng MP3 trước tinh chỉnh: {before_fit_ms / 1000:.2f}s")
+    if speed_factor > 1.0:
+        print(f"Đã tăng tốc audio bằng ffmpeg atempo: x{speed_factor:.3f}")
+    print(f"Thời lượng MP3 cuối: {final_duration_ms / 1000:.2f}s")
 
 
 def convert_srt_to_mp3(
@@ -318,13 +474,18 @@ def convert_srt_to_mp3(
     workers: int = 8,
     slow: bool = False,
     pause_ms: int | str = "natural",
-    max_chars_per_part: int = 350,
+    max_chars_per_part: int = 700,
+    max_sentence_chars: int = 700,
+    merge_sentences: bool = True,
+    fit_to_srt_duration: bool = True,
+    target_extra_seconds: float = 2.0,
+    max_speed_factor: float = 1.5,
     retries: int = 3,
     retry_delay: float = 1.5,
     bitrate: str = "192k",
     keep_temp: bool = False,
 ) -> Path:
-    """Pipeline hoàn chỉnh: đọc SRT, TTS đa luồng, ghép MP3."""
+    """Pipeline hoàn chỉnh: đọc SRT, gom câu, TTS đa luồng, ghép MP3."""
     input_path = input_path.expanduser().resolve()
     output_path = output_path.expanduser().resolve()
 
@@ -332,18 +493,29 @@ def convert_srt_to_mp3(
         raise FileNotFoundError(f"Không tìm thấy file SRT: {input_path}")
 
     srt_text = read_text_auto(input_path)
-    captions = parse_srt_text(srt_text)
+    srt_duration_ms = get_srt_duration_ms(srt_text)
+    raw_captions = parse_srt_text(srt_text)
+    captions = (
+        merge_incomplete_sentences(raw_captions, max_sentence_chars=max_sentence_chars)
+        if merge_sentences
+        else raw_captions
+    )
     parts = build_speech_parts(captions, max_chars_per_part=max_chars_per_part)
 
-    if not captions:
+    if not raw_captions:
         raise ValueError("File SRT không có nội dung lời thoại để đọc")
     if not parts:
         raise ValueError("Không tạo được phần đọc nào từ file SRT")
 
     temp_dir = Path(tempfile.mkdtemp(prefix="srt_tts_"))
-    print(f"Số block có lời: {len(captions)}")
-    print(f"Số đoạn TTS sau khi chia: {len(parts)}")
+    print(f"Số block có lời trong SRT: {len(raw_captions)}")
+    print(f"Số câu/đoạn sau khi gom: {len(captions)}")
+    print(f"Số đoạn TTS sau khi chia kỹ thuật: {len(parts)}")
+    if srt_duration_ms:
+        print(f"Thời lượng mục tiêu từ SRT: {srt_duration_ms / 1000:.2f}s")
+    print(f"Gom block bị ngắt giữa câu: {merge_sentences}")
     print(f"Khoảng nghỉ giữa câu: {pause_ms}")
+    print(f"Tự tinh chỉnh tốc độ theo SRT: {fit_to_srt_duration}")
     print(f"Thư mục tạm: {temp_dir}")
 
     try:
@@ -357,7 +529,16 @@ def convert_srt_to_mp3(
             retries=retries,
             retry_delay=retry_delay,
         )
-        concat_mp3(results, output_path=output_path, pause_ms=pause_ms, bitrate=bitrate)
+        concat_mp3(
+            results,
+            output_path=output_path,
+            pause_ms=pause_ms,
+            bitrate=bitrate,
+            srt_duration_ms=srt_duration_ms,
+            fit_to_srt_duration=fit_to_srt_duration,
+            target_extra_seconds=target_extra_seconds,
+            max_speed_factor=max_speed_factor,
+        )
     finally:
         if keep_temp:
             print(f"Giữ file tạm tại: {temp_dir}")
@@ -391,7 +572,7 @@ def pause_value(value: str) -> int | str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Đọc file SRT thành MP3 liền mạch bằng gTTS đa luồng, không căn timing subtitle."
+        description="Đọc file SRT thành MP3 bằng gTTS đa luồng, gom các block bị ngắt giữa câu."
     )
     parser.add_argument("input", type=Path, help="Đường dẫn file .srt")
     parser.add_argument("-o", "--output", type=Path, default=Path("output.mp3"), help="File MP3 đầu ra")
@@ -403,13 +584,44 @@ def build_parser() -> argparse.ArgumentParser:
         "--pause-ms",
         type=pause_value,
         default="natural",
-        help="Khoảng nghỉ giữa các đoạn: natural/auto hoặc số ms cố định",
+        help="Khoảng nghỉ giữa các câu: natural/auto hoặc số ms cố định",
     )
-    parser.add_argument("--max-chars", type=positive_int, default=350, help="Số ký tự tối đa mỗi request TTS")
+    parser.add_argument("--max-chars", type=positive_int, default=700, help="Số ký tự tối đa mỗi request TTS")
+    parser.add_argument(
+        "--max-sentence-chars",
+        type=positive_int,
+        default=700,
+        help="Độ dài tối đa khi gom các block bị ngắt giữa câu",
+    )
+    parser.add_argument(
+        "--no-merge-sentences",
+        action="store_false",
+        dest="merge_sentences",
+        help="Tắt gom block SRT thành câu hoàn chỉnh",
+    )
+    parser.add_argument(
+        "--no-fit-duration",
+        action="store_false",
+        dest="fit_to_srt_duration",
+        help="Tắt tự tăng tốc nếu MP3 dài hơn thời lượng SRT quá nhiều",
+    )
+    parser.add_argument(
+        "--target-extra-seconds",
+        type=float,
+        default=2.0,
+        help="Cho phép MP3 dài hơn SRT bao nhiêu giây trước khi tăng tốc",
+    )
+    parser.add_argument(
+        "--max-speed-factor",
+        type=float,
+        default=1.5,
+        help="Mức tăng tốc tối đa khi fit thời lượng, ví dụ 1.5 = nhanh hơn 50%",
+    )
     parser.add_argument("--retries", type=positive_int, default=3, help="Số lần thử lại khi tạo một đoạn lỗi")
     parser.add_argument("--retry-delay", type=float, default=1.5, help="Thời gian chờ retry cơ bản, giây")
     parser.add_argument("--bitrate", default="192k", help="Bitrate MP3 đầu ra")
     parser.add_argument("--keep-temp", action="store_true", help="Giữ lại các MP3 tạm để debug")
+    parser.set_defaults(merge_sentences=True, fit_to_srt_duration=True)
     return parser
 
 
@@ -427,6 +639,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             slow=args.slow,
             pause_ms=args.pause_ms,
             max_chars_per_part=args.max_chars,
+            max_sentence_chars=args.max_sentence_chars,
+            merge_sentences=args.merge_sentences,
+            fit_to_srt_duration=args.fit_to_srt_duration,
+            target_extra_seconds=args.target_extra_seconds,
+            max_speed_factor=args.max_speed_factor,
             retries=args.retries,
             retry_delay=args.retry_delay,
             bitrate=args.bitrate,
