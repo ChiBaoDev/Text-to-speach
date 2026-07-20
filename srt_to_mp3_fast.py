@@ -5,6 +5,7 @@
 - Tự gom các block SRT bị ngắt giữa câu thành câu hoàn chỉnh.
 - Mặc định dùng Edge TTS để tránh lỗi 429/rate-limit thường gặp của gTTS.
 - Vẫn hỗ trợ gTTS nếu cần.
+- Có thể dùng OpenAI GPT API để nhận diện câu/cụm đọc tự nhiên hơn.
 - Ghép tất cả audio đúng thứ tự thành một file MP3.
 """
 
@@ -13,6 +14,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import html
+import json
+import os
 import random
 import re
 import shutil
@@ -25,6 +28,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 import edge_tts
+import requests
 from gtts import gTTS
 from pydub import AudioSegment
 from tqdm.auto import tqdm
@@ -63,6 +67,12 @@ DEFAULT_EDGE_VOICE_BY_LANG = {
     "zh": "zh-CN-XiaoxiaoNeural",
 }
 SUPPORTED_PROVIDERS = {"edge", "gtts"}
+DEFAULT_AI_SEGMENT_PROVIDER = "gpt"
+SUPPORTED_AI_SEGMENT_PROVIDERS = {"gpt", "gemini"}
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+OPENAI_CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions"
+DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
+GEMINI_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 
 @dataclass(frozen=True)
@@ -170,14 +180,28 @@ def parse_srt_text(srt_text: str) -> list[str]:
     return captions
 
 
+def fallback_split_text_into_sentences(text: str, max_sentence_chars: int = 700) -> list[str]:
+    """Tách câu fallback bằng dấu câu và ngưỡng độ dài."""
+    text = clean_caption_text(text)
+    if not text:
+        return []
+
+    pieces = re.split(r"(?<=[.!?。！？…])\s+", text)
+    sentences: list[str] = []
+    for piece in pieces:
+        piece = clean_caption_text(piece)
+        if not piece:
+            continue
+        if len(piece) <= max_sentence_chars:
+            sentences.append(piece)
+        else:
+            sentences.extend(split_by_words(piece, max_sentence_chars))
+    return sentences
+
+
 def merge_incomplete_sentences(captions: Iterable[str], max_sentence_chars: int = 700) -> list[str]:
     """Gom các block SRT bị ngắt giữa câu thành câu/đoạn hoàn chỉnh.
 
-    Ví dụ SRT hay bị tách như:
-    - Block 1: "Hôm nay tôi muốn"
-    - Block 2: "giới thiệu với các bạn."
-
-    Hàm này sẽ ghép thành: "Hôm nay tôi muốn giới thiệu với các bạn."
     Chỉ khi gặp dấu kết câu như `.`, `?`, `!`, `…` mới xem là hết câu.
     Nếu phụ đề không có dấu câu, `max_sentence_chars` sẽ chặn để không tạo request TTS quá dài.
     """
@@ -194,13 +218,164 @@ def merge_incomplete_sentences(captions: Iterable[str], max_sentence_chars: int 
         current = clean_caption_text(" ".join(buffer))
 
         if has_sentence_end(current) or len(current) >= max_sentence_chars:
-            merged.append(current)
+            merged.extend(fallback_split_text_into_sentences(current, max_sentence_chars=max_sentence_chars))
             buffer = []
 
     if buffer:
-        merged.append(clean_caption_text(" ".join(buffer)))
+        merged.extend(fallback_split_text_into_sentences(" ".join(buffer), max_sentence_chars=max_sentence_chars))
 
     return merged
+
+
+def chunk_captions_for_ai(captions: Sequence[str], max_chars: int = 9000) -> list[str]:
+    """Gộp caption thành các chunk vừa đủ để gửi AI."""
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    for caption in captions:
+        caption = clean_caption_text(caption)
+        if not caption:
+            continue
+        addition_len = len(caption) + 1
+        if current and current_len + addition_len > max_chars:
+            chunks.append("\n".join(current))
+            current = []
+            current_len = 0
+        current.append(caption)
+        current_len += addition_len
+
+    if current:
+        chunks.append("\n".join(current))
+
+    return chunks
+
+
+def extract_gemini_text(response_json: dict) -> str:
+    """Lấy text trả về từ Gemini generateContent."""
+    candidates = response_json.get("candidates") or []
+    if not candidates:
+        return ""
+    parts = candidates[0].get("content", {}).get("parts", [])
+    return "\n".join(part.get("text", "") for part in parts if isinstance(part, dict)).strip()
+
+
+def parse_ai_sentences(raw_text: str, max_sentence_chars: int = 700) -> list[str]:
+    """Parse JSON từ AI, fallback về tách dòng nếu model trả không chuẩn."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    sentences: list[str] = []
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            parsed = parsed.get("sentences", [])
+        if isinstance(parsed, list):
+            sentences = [clean_caption_text(str(item)) for item in parsed if clean_caption_text(str(item))]
+    except json.JSONDecodeError:
+        sentences = [clean_caption_text(line.lstrip("-•0123456789. ")) for line in cleaned.splitlines()]
+        sentences = [line for line in sentences if line]
+
+    normalized: list[str] = []
+    for sentence in sentences:
+        normalized.extend(fallback_split_text_into_sentences(sentence, max_sentence_chars=max_sentence_chars))
+    return normalized
+
+
+def build_ai_segmentation_prompt(chunk: str) -> str:
+    """Prompt yêu cầu AI ghép phụ đề bị cắt dòng và tách câu/cụm đọc tự nhiên."""
+    return f"""
+Bạn là công cụ chuẩn hóa phụ đề tiếng Việt để text-to-speech.
+Nhiệm vụ: ghép các dòng phụ đề bị ngắt giữa câu và tách thành danh sách câu/cụm đọc tự nhiên.
+Yêu cầu:
+- Giữ nguyên nội dung, không viết lại, không thêm ý mới.
+- Sửa xuống dòng thành khoảng trắng.
+- Một câu hoàn chỉnh nên là một item.
+- Nếu câu quá dài, chia thành cụm đọc tự nhiên ngắn hơn, ưu tiên tại dấu phẩy/liên từ, không cắt giữa cụm từ.
+- Mỗi item sẽ được đọc rồi nghỉ tự nhiên, nên đừng gom quá nhiều câu vào một item.
+- Không đánh số, không markdown.
+- Chỉ trả về JSON object dạng: {{"sentences": ["Câu 1.", "Câu 2?"]}}
+
+Nội dung phụ đề:
+{chunk}
+""".strip()
+
+
+def ai_segment_sentences_with_gpt(
+    captions: Sequence[str],
+    api_key: str,
+    model: str = DEFAULT_OPENAI_MODEL,
+    max_sentence_chars: int = 700,
+    timeout: int = 90,
+) -> list[str]:
+    """Dùng OpenAI GPT để nhận diện ranh giới câu tự nhiên từ các block SRT."""
+    if not api_key:
+        return []
+
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    all_sentences: list[str] = []
+
+    for chunk in tqdm(chunk_captions_for_ai(captions), desc="GPT tách câu", unit="chunk"):
+        payload = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Bạn chỉ trả JSON hợp lệ theo schema {\"sentences\": [\"...\"]}.",
+                },
+                {"role": "user", "content": build_ai_segmentation_prompt(chunk)},
+            ],
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+        }
+        response = requests.post(OPENAI_CHAT_COMPLETIONS_URL, headers=headers, json=payload, timeout=timeout)
+        response.raise_for_status()
+        raw_text = response.json()["choices"][0]["message"]["content"]
+        sentences = parse_ai_sentences(raw_text, max_sentence_chars=max_sentence_chars)
+        all_sentences.extend(sentences)
+
+    return all_sentences
+
+
+def ai_segment_sentences_with_gemini(
+    captions: Sequence[str],
+    api_key: str,
+    model: str = DEFAULT_GEMINI_MODEL,
+    max_sentence_chars: int = 700,
+    timeout: int = 90,
+) -> list[str]:
+    """Dùng Gemini để nhận diện ranh giới câu tự nhiên từ các block SRT."""
+    if not api_key:
+        return []
+
+    url = GEMINI_API_URL_TEMPLATE.format(model=model)
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    all_sentences: list[str] = []
+
+    for chunk in tqdm(chunk_captions_for_ai(captions), desc="Gemini tách câu", unit="chunk"):
+        payload = {
+            "contents": [{"parts": [{"text": build_ai_segmentation_prompt(chunk)}]}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            },
+        }
+        response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        response.raise_for_status()
+        raw_text = extract_gemini_text(response.json())
+        sentences = parse_ai_sentences(raw_text, max_sentence_chars=max_sentence_chars)
+        all_sentences.extend(sentences)
+
+    return all_sentences
+
+
+def normalize_ai_segment_provider(ai_provider: str) -> str:
+    normalized = ai_provider.strip().lower()
+    if normalized not in SUPPORTED_AI_SEGMENT_PROVIDERS:
+        raise ValueError(f"AI segment provider không hỗ trợ: {ai_provider}. Chọn: gpt hoặc gemini")
+    return normalized
 
 
 def split_long_text(text: str, max_chars: int) -> list[str]:
@@ -559,6 +734,12 @@ def convert_srt_to_mp3(
     max_chars_per_part: int = 700,
     max_sentence_chars: int = 700,
     merge_sentences: bool = True,
+    ai_segment: bool = False,
+    ai_segment_provider: str = DEFAULT_AI_SEGMENT_PROVIDER,
+    openai_api_key: str | None = None,
+    openai_model: str = DEFAULT_OPENAI_MODEL,
+    gemini_api_key: str | None = None,
+    gemini_model: str = DEFAULT_GEMINI_MODEL,
     fit_to_srt_duration: bool = True,
     target_extra_seconds: float = 2.0,
     max_speed_factor: float = 1.5,
@@ -580,11 +761,50 @@ def convert_srt_to_mp3(
     srt_text = read_text_auto(input_path)
     srt_duration_ms = get_srt_duration_ms(srt_text)
     raw_captions = parse_srt_text(srt_text)
-    captions = (
-        merge_incomplete_sentences(raw_captions, max_sentence_chars=max_sentence_chars)
-        if merge_sentences
-        else raw_captions
-    )
+    captions: list[str]
+    resolved_ai_provider = normalize_ai_segment_provider(ai_segment_provider)
+    resolved_openai_key = openai_api_key or os.getenv("OPENAI_API_KEY")
+    resolved_gemini_key = gemini_api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    used_ai_segment = False
+
+    if ai_segment:
+        try:
+            if resolved_ai_provider == "gpt":
+                if not resolved_openai_key:
+                    raise RuntimeError("chưa có OPENAI_API_KEY")
+                captions = ai_segment_sentences_with_gpt(
+                    raw_captions,
+                    api_key=resolved_openai_key,
+                    model=openai_model,
+                    max_sentence_chars=max_sentence_chars,
+                )
+            else:
+                if not resolved_gemini_key:
+                    raise RuntimeError("chưa có GEMINI_API_KEY hoặc GOOGLE_API_KEY")
+                captions = ai_segment_sentences_with_gemini(
+                    raw_captions,
+                    api_key=resolved_gemini_key,
+                    model=gemini_model,
+                    max_sentence_chars=max_sentence_chars,
+                )
+
+            if not captions:
+                raise RuntimeError(f"{resolved_ai_provider} không trả về câu nào")
+            used_ai_segment = True
+        except Exception as exc:  # noqa: BLE001 - fallback để không mất job TTS
+            print(f"Cảnh báo: AI tách câu bằng {resolved_ai_provider} lỗi, fallback về tách câu thường: {exc}")
+            captions = (
+                merge_incomplete_sentences(raw_captions, max_sentence_chars=max_sentence_chars)
+                if merge_sentences
+                else fallback_split_text_into_sentences(" ".join(raw_captions), max_sentence_chars=max_sentence_chars)
+            )
+    else:
+        captions = (
+            merge_incomplete_sentences(raw_captions, max_sentence_chars=max_sentence_chars)
+            if merge_sentences
+            else fallback_split_text_into_sentences(" ".join(raw_captions), max_sentence_chars=max_sentence_chars)
+        )
+
     parts = build_speech_parts(captions, max_chars_per_part=max_chars_per_part)
 
     if not raw_captions:
@@ -594,10 +814,11 @@ def convert_srt_to_mp3(
 
     temp_dir = Path(tempfile.mkdtemp(prefix="srt_tts_"))
     print(f"Số block có lời trong SRT: {len(raw_captions)}")
-    print(f"Số câu/đoạn sau khi gom: {len(captions)}")
+    print(f"Số câu/cụm đọc sau khi tách: {len(captions)}")
     print(f"Số đoạn TTS sau khi chia kỹ thuật: {len(parts)}")
     if srt_duration_ms:
         print(f"Thời lượng mục tiêu từ SRT: {srt_duration_ms / 1000:.2f}s")
+    print(f"AI tách câu: {used_ai_segment} (provider: {resolved_ai_provider})")
     print(f"Gom block bị ngắt giữa câu: {merge_sentences}")
     print(f"Provider TTS: {provider}")
     if provider == "edge":
@@ -694,6 +915,21 @@ def build_parser() -> argparse.ArgumentParser:
         dest="merge_sentences",
         help="Tắt gom block SRT thành câu hoàn chỉnh",
     )
+    parser.add_argument("--ai-segment", action="store_true", help="Dùng AI API để nhận diện/tách câu tự nhiên")
+    parser.add_argument(
+        "--ai-segment-provider",
+        choices=sorted(SUPPORTED_AI_SEGMENT_PROVIDERS),
+        default=DEFAULT_AI_SEGMENT_PROVIDER,
+        help="Provider AI dùng để tách câu, mặc định gpt",
+    )
+    parser.add_argument("--openai-api-key", default=None, help="OpenAI API key; nếu bỏ trống sẽ đọc OPENAI_API_KEY")
+    parser.add_argument("--openai-model", default=DEFAULT_OPENAI_MODEL, help="OpenAI GPT model dùng để tách câu")
+    parser.add_argument(
+        "--gemini-api-key",
+        default=None,
+        help="Gemini API key; nếu bỏ trống sẽ đọc GEMINI_API_KEY hoặc GOOGLE_API_KEY",
+    )
+    parser.add_argument("--gemini-model", default=DEFAULT_GEMINI_MODEL, help="Gemini model dùng để tách câu")
     parser.add_argument(
         "--no-fit-duration",
         action="store_false",
@@ -739,6 +975,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_chars_per_part=args.max_chars,
             max_sentence_chars=args.max_sentence_chars,
             merge_sentences=args.merge_sentences,
+            ai_segment=args.ai_segment,
+            ai_segment_provider=args.ai_segment_provider,
+            openai_api_key=args.openai_api_key,
+            openai_model=args.openai_model,
+            gemini_api_key=args.gemini_api_key,
+            gemini_model=args.gemini_model,
             fit_to_srt_duration=args.fit_to_srt_duration,
             target_extra_seconds=args.target_extra_seconds,
             max_speed_factor=args.max_speed_factor,
